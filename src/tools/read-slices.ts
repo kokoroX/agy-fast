@@ -14,7 +14,14 @@ import {
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
   sliceSafeChars,
+  truncateWithByteNotice,
+  truncateWithNotice,
 } from "../utils/output-filter.js";
+import {
+  canFitSpillFooter,
+  formatSpillFooter,
+  writeSpillFile,
+} from "../utils/spill.js";
 
 export interface SliceRequest {
   path: string;
@@ -2801,6 +2808,74 @@ function packOutlineToBudget(
   return fallbackFooter ? `${header}${fallbackFooter}` : header;
 }
 
+const HEADER_SKIP_EXTS = new Set([".md", ".mdx", ".markdown", ".txt", ".json", ".jsonc"]);
+
+function detectHeaderRange(
+  filePath: string,
+  lines: string[],
+  symbols: SymbolEntry[],
+): { start: number; end: number } | null {
+  if (symbols.length === 0) return null;
+  if (HEADER_SKIP_EXTS.has(path.extname(filePath).toLowerCase())) return null;
+
+  let firstStart = Number.POSITIVE_INFINITY;
+  for (const sym of symbols) {
+    if (sym.startLine < firstStart) firstStart = sym.startLine;
+  }
+  if (!Number.isFinite(firstStart) || firstStart <= 3) return null;
+
+  let inBlockComment = false;
+  let lastCodeLine = 0;
+  const limit = Math.min(firstStart - 1, lines.length);
+
+  for (let i = 0; i < limit; i++) {
+    let line = lines[i]?.trim() ?? "";
+    if (!line) continue;
+    if (i === 0 && line.startsWith("#!")) continue;
+
+    while (line.length > 0) {
+      if (inBlockComment) {
+        const endIdx = line.indexOf("*/");
+        const htmlEndIdx = line.indexOf("-->");
+        if (endIdx >= 0 && (htmlEndIdx < 0 || endIdx <= htmlEndIdx)) {
+          line = line.slice(endIdx + 2).trim();
+          inBlockComment = false;
+          continue;
+        }
+        if (htmlEndIdx >= 0) {
+          line = line.slice(htmlEndIdx + 3).trim();
+          inBlockComment = false;
+          continue;
+        }
+        line = "";
+        break;
+      }
+
+      if (line.startsWith("/*")) {
+        inBlockComment = true;
+        line = line.slice(2).trim();
+        continue;
+      }
+      if (line.startsWith("<!--")) {
+        inBlockComment = true;
+        line = line.slice(4).trim();
+        continue;
+      }
+      if (line.startsWith("//") || line.startsWith("#") || line.startsWith("--")) {
+        line = "";
+        break;
+      }
+      break;
+    }
+
+    if (line.length > 0) {
+      lastCodeLine = i + 1;
+    }
+  }
+
+  return lastCodeLine >= 1 ? { start: 1, end: lastCodeLine } : null;
+}
+
 export async function runReadSlices(
   input: ReadSlicesInput,
 ): Promise<{ text: string; isError: boolean }> {
@@ -3075,7 +3150,10 @@ export async function runReadSlices(
         try {
           const { lines } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const headerRange = detectHeaderRange(absPath, lines, symbols);
+          const header = headerRange
+            ? `## Outline: ${relPath} (${lines.length} lines) [header L1-L${headerRange.end}]`
+            : `## Outline: ${relPath} (${lines.length} lines)`;
           if (symbols.length === 0) {
             return {
               kind: "static",
@@ -3189,12 +3267,18 @@ export async function runReadSlices(
   const rawBytes = byteSizes.reduce((sum, n) => sum + n, 0) + sepBytes;
   const isOverBudget = rawChars > maxChars || rawBytes > maxBytes;
 
+  const fullRaw = sectionEntries.map((s) => s.fullText).join(separator);
+
   if (!isOverBudget) {
     return {
-      text: sectionEntries.map((s) => s.fullText).join(separator),
+      text: fullRaw,
       isError: false,
     };
   }
+
+  const spillTool = slices.length > 0 ? "read_slices" : "quick_outline";
+  const spill = await writeSpillFile(spillTool, fullRaw);
+  const spillFooter = spill ? formatSpillFooter(spill) : "";
 
   const activeTip =
     slices.length > 0
@@ -3203,8 +3287,16 @@ export async function runReadSlices(
         ? OUTLINE_BATCH_TIP
         : null;
   const applyTip = activeTip !== null && maxChars > activeTip.length + 200;
-  const tipChars = applyTip ? activeTip.length : 0;
-  const tipBytes = applyTip ? Buffer.byteLength(activeTip, "utf8") : 0;
+  const baseTip = applyTip ? activeTip : "";
+  const remCharsForSpill = maxChars - baseTip.length;
+  const remBytesForSpill = maxBytes - Buffer.byteLength(baseTip, "utf8");
+  const applySpill =
+    spill !== null &&
+    canFitSpillFooter(remCharsForSpill, remBytesForSpill, spillFooter);
+  const combinedTip = `${baseTip}${applySpill ? spillFooter : ""}`;
+
+  const tipChars = combinedTip.length;
+  const tipBytes = Buffer.byteLength(combinedTip, "utf8");
   const bodyMaxChars = maxChars - tipChars;
   const bodyMaxBytes = maxBytes - tipBytes;
 
@@ -3228,15 +3320,21 @@ export async function runReadSlices(
     return entry.fullText;
   });
 
-  const body = fitSectionsToByteBudget(
+  let body = fitSectionsToByteBudget(
     sections,
     bodyMaxChars,
     bodyMaxBytes,
     separator,
   );
+  if (body.length > bodyMaxChars) {
+    body = truncateWithNotice(body, bodyMaxChars);
+  }
+  if (Buffer.byteLength(body, "utf8") > bodyMaxBytes) {
+    body = truncateWithByteNotice(body, bodyMaxBytes);
+  }
 
   return {
-    text: applyTip ? `${body}${activeTip}` : body,
+    text: combinedTip ? `${body}${combinedTip}` : body,
     isError: false,
   };
 }

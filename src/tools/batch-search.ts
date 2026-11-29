@@ -29,6 +29,12 @@ import {
   fitSectionsToByteBudget,
   sliceSafeChars,
 } from "../utils/output-filter.js";
+import {
+  appendSpillFooterSafely,
+  canFitSpillFooter,
+  formatSpillFooter,
+  writeSpillFile,
+} from "../utils/spill.js";
 
 export type SearchQueryType = "text" | "regex" | "glob" | "fuzzy" | "git";
 
@@ -2594,20 +2600,39 @@ export async function runBatchSearch(
   const overChars = joined.length > maxChars;
   const overBytes = Buffer.byteLength(joined, "utf8") > maxBytes;
 
+  if (!overChars && !overBytes) {
+    return {
+      text: joined,
+      isError: false,
+    };
+  }
+
+  const spill = await writeSpillFile("batch_search", joined);
+  const footer = spill ? formatSpillFooter(spill) : "";
+  const includeFooter =
+    spill !== null && canFitSpillFooter(maxChars, maxBytes, footer);
+  const bodyMaxChars = includeFooter ? maxChars - footer.length : maxChars;
+  const bodyMaxBytes = includeFooter
+    ? maxBytes - Buffer.byteLength(footer, "utf8")
+    : maxBytes;
+
+  const overBodyChars = joined.length > bodyMaxChars;
+  const overBodyBytes = Buffer.byteLength(joined, "utf8") > bodyMaxBytes;
+
   let finalSections = rawSections;
-  if (overChars || overBytes) {
+  if (overBodyChars || overBodyBytes) {
     const rawCharLens = rawSections.map((s) => s.length);
     const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
-    const byteBudgets = overBytes
-      ? computeWaterFillBudgets(rawByteLens, Math.max(0, maxBytes - sepBytes))
-      : rawByteLens.map(() => maxBytes);
-    const charBudgets = overChars
-      ? computeWaterFillBudgets(rawCharLens, Math.max(0, maxChars - sepChars))
+    const byteBudgets = overBodyBytes
+      ? computeWaterFillBudgets(rawByteLens, Math.max(0, bodyMaxBytes - sepBytes))
+      : rawByteLens.map(() => bodyMaxBytes);
+    const charBudgets = overBodyChars
+      ? computeWaterFillBudgets(rawCharLens, Math.max(0, bodyMaxChars - sepChars))
       : computeWaterFillBudgets(
           rawCharLens.map((len, idx) =>
-            rawByteLens[idx]! > byteBudgets[idx]! ? maxChars : len,
+            rawByteLens[idx]! > byteBudgets[idx]! ? bodyMaxChars : len,
           ),
-          Math.max(0, maxChars - sepChars),
+          Math.max(0, bodyMaxChars - sepChars),
         );
 
     finalSections = executed.map((ex, idx) => {
@@ -2633,8 +2658,16 @@ export async function runBatchSearch(
   }
 
   // Allocate budget fairly across queries via water-filling within maxChars & inline UTF-8 byte ceiling
+  const body = fitSectionsToByteBudget(
+    finalSections,
+    bodyMaxChars,
+    bodyMaxBytes,
+    separator,
+  );
   return {
-    text: fitSectionsToByteBudget(finalSections, maxChars, maxBytes, separator),
+    text: includeFooter
+      ? appendSpillFooterSafely(body, maxChars, maxBytes, spill)
+      : body,
     isError: false,
   };
 }

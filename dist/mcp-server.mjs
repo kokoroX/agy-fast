@@ -4,8 +4,8 @@
 
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
-import { promises as fs2 } from "node:fs";
-import path3 from "node:path";
+import { promises as fs3 } from "node:fs";
+import path4 from "node:path";
 
 // src/utils/arg-validation.ts
 function isPlainObject(value) {
@@ -2163,6 +2163,132 @@ function getTailLines(text, count) {
   return lines.slice(-count).join("\n");
 }
 
+// src/utils/spill.ts
+import crypto from "node:crypto";
+import { promises as fs2 } from "node:fs";
+import os3 from "node:os";
+import path3 from "node:path";
+var MAX_SPILL_FILE_BYTES = 4 * 1024 * 1024;
+var SPILL_TTL_MS = 24 * 60 * 60 * 1e3;
+var SPILL_MAX_FILES = 64;
+var SPILL_CLEANUP_INTERVAL_MS = 6e4;
+var SPILL_CAP_SUFFIX = "\n... [spill file capped at 4 MB]\n";
+var lastCleanupByDir = /* @__PURE__ */ new Map();
+function isSpillEnabled() {
+  const raw = process.env.AGY_FAST_SPILL?.trim().toLowerCase();
+  if (!raw) return true;
+  return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
+}
+function getSpillDir() {
+  const custom = process.env.AGY_FAST_SPILL_DIR?.trim();
+  return custom ? path3.resolve(custom) : path3.join(os3.tmpdir(), "agy-fast-spill");
+}
+function countLinesFast(text) {
+  if (!text) return 0;
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return text.charCodeAt(text.length - 1) === 10 ? count : count + 1;
+}
+async function maybeCleanupSpillDir(dir) {
+  const now = Date.now();
+  const last = lastCleanupByDir.get(dir) ?? 0;
+  if (now - last < SPILL_CLEANUP_INTERVAL_MS) return;
+  lastCleanupByDir.set(dir, now);
+  try {
+    const entries = await fs2.readdir(dir, { withFileTypes: true });
+    const txtFiles = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".txt")) continue;
+      const fullPath = path3.join(dir, entry.name);
+      try {
+        const st = await fs2.stat(fullPath);
+        if (now - st.mtimeMs > SPILL_TTL_MS) {
+          await fs2.rm(fullPath, { force: true }).catch(() => {
+          });
+        } else {
+          txtFiles.push({ fullPath, mtimeMs: st.mtimeMs });
+        }
+      } catch {
+      }
+    }
+    if (txtFiles.length > SPILL_MAX_FILES) {
+      txtFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const stale = txtFiles.slice(SPILL_MAX_FILES);
+      await Promise.all(
+        stale.map((item) => fs2.rm(item.fullPath, { force: true }).catch(() => {
+        }))
+      );
+    }
+  } catch {
+  }
+}
+async function writeSpillFile(toolName, fullText) {
+  if (!isSpillEnabled() || fullText.length === 0) return null;
+  try {
+    const dir = getSpillDir();
+    await fs2.mkdir(dir, { recursive: true, mode: 448 });
+    const capSuffixBytes = Buffer.byteLength(SPILL_CAP_SUFFIX, "utf8");
+    const rawBytes = Buffer.byteLength(fullText, "utf8");
+    let content = fullText;
+    let capped = false;
+    if (rawBytes > MAX_SPILL_FILE_BYTES) {
+      const sliced = sliceUtf8Bytes(
+        fullText,
+        Math.max(0, MAX_SPILL_FILE_BYTES - capSuffixBytes)
+      );
+      content = `${sliced}${SPILL_CAP_SUFFIX}`;
+      capped = true;
+    }
+    const safeTool = toolName.toLowerCase().replace(/[^a-z0-9_-]+/g, "_") || "tool";
+    const digest = crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
+    const fileName = `${safeTool}-${digest}.txt`;
+    const filePath = path3.join(dir, fileName);
+    await fs2.writeFile(filePath, content, { encoding: "utf8", mode: 384 });
+    const bytes = Buffer.byteLength(content, "utf8");
+    const lines = countLinesFast(content);
+    void maybeCleanupSpillDir(dir);
+    return {
+      path: filePath,
+      bytes,
+      lines,
+      capped
+    };
+  } catch {
+    return null;
+  }
+}
+function formatSpillFooter(info) {
+  const kb = (info.bytes / 1024).toFixed(1);
+  return `
+[full output saved (${kb} KB, ${info.lines} lines): ${info.path} \u2014 use read_file if truncated]`;
+}
+function canFitSpillFooter(maxChars, maxBytes, footer, minBodyBudget = 200) {
+  const footerBytes = Buffer.byteLength(footer, "utf8");
+  return maxChars >= footer.length + minBodyBudget && maxBytes >= footerBytes + minBodyBudget;
+}
+function appendSpillFooterSafely(inlineText, maxChars, maxBytes, info) {
+  const clamp = (text, cCap, bCap) => {
+    let out = text.length > cCap ? truncateWithNotice(text, cCap) : text;
+    if (Buffer.byteLength(out, "utf8") > bCap) {
+      out = truncateWithByteNotice(out, bCap);
+    }
+    return out;
+  };
+  if (!info) {
+    return clamp(inlineText, maxChars, maxBytes);
+  }
+  const footer = formatSpillFooter(info);
+  if (!canFitSpillFooter(maxChars, maxBytes, footer)) {
+    return clamp(inlineText, maxChars, maxBytes);
+  }
+  const bodyMaxChars = maxChars - footer.length;
+  const bodyMaxBytes = maxBytes - Buffer.byteLength(footer, "utf8");
+  const body = clamp(inlineText, bodyMaxChars, bodyMaxBytes);
+  return `${body}${footer}`;
+}
+
 // src/tools/apply-edits.ts
 function computeLineStarts(text) {
   const starts = [0];
@@ -2549,7 +2675,7 @@ function countLines(text) {
 }
 var OVERWRITE_HEADER_PEEK_BYTES = 8192;
 async function readFileHeaderBytes(filePath, maxBytes = OVERWRITE_HEADER_PEEK_BYTES) {
-  const fh = await fs2.open(filePath, "r");
+  const fh = await fs3.open(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(maxBytes);
     const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
@@ -2576,7 +2702,7 @@ async function readOverwriteOriginal(writeTargetPath, size, relPath) {
       return { ok: false, error: nonTextErr2 };
     }
   }
-  const buffer = await fs2.readFile(writeTargetPath);
+  const buffer = await fs3.readFile(writeTargetPath);
   const nonTextErr = classifyNonTextOverwriteBuffer(buffer, relPath);
   if (nonTextErr) {
     return { ok: false, error: nonTextErr };
@@ -2599,20 +2725,20 @@ function isGitInternalPath(filePath, platform = process.platform) {
 }
 async function canonicalizeTargetPath(absPath) {
   try {
-    return await fs2.realpath(absPath);
+    return await fs3.realpath(absPath);
   } catch {
     const trailingSegments = [];
     let current = absPath;
     while (true) {
-      const parent = path3.dirname(current);
+      const parent = path4.dirname(current);
       if (parent === current) {
         return absPath;
       }
-      trailingSegments.push(path3.basename(current));
+      trailingSegments.push(path4.basename(current));
       current = parent;
       try {
-        const realAncestor = await fs2.realpath(current);
-        return path3.join(realAncestor, ...trailingSegments.reverse());
+        const realAncestor = await fs3.realpath(current);
+        return path4.join(realAncestor, ...trailingSegments.reverse());
       } catch {
       }
     }
@@ -2620,17 +2746,17 @@ async function canonicalizeTargetPath(absPath) {
 }
 async function findMissingAncestorDirs(dir) {
   const missing = [];
-  let current = path3.resolve(dir);
+  let current = path4.resolve(dir);
   while (true) {
     try {
-      await fs2.lstat(current);
+      await fs3.lstat(current);
       break;
     } catch (err) {
       if (err?.code !== "ENOENT") {
         break;
       }
       missing.push(current);
-      const parent = path3.dirname(current);
+      const parent = path4.dirname(current);
       if (parent === current) break;
       current = parent;
     }
@@ -2645,7 +2771,7 @@ async function commitPlannedWrites(plans) {
     for (const plan of plans) {
       if (plan.isNoOp) continue;
       const target = plan.writeTargetPath;
-      const dir = path3.dirname(target);
+      const dir = path4.dirname(target);
       const missingDirs = await findMissingAncestorDirs(dir);
       for (let i = missingDirs.length - 1; i >= 0; i--) {
         const d = missingDirs[i];
@@ -2654,42 +2780,42 @@ async function commitPlannedWrites(plans) {
           createdDirs.push(d);
         }
       }
-      await fs2.mkdir(dir, { recursive: true });
-      const tmpPath = path3.join(
+      await fs3.mkdir(dir, { recursive: true });
+      const tmpPath = path4.join(
         dir,
         `.agy-tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       );
       try {
-        await fs2.writeFile(tmpPath, plan.newContent, "utf8");
+        await fs3.writeFile(tmpPath, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
-          await fs2.chmod(tmpPath, plan.originalMode);
+          await fs3.chmod(tmpPath, plan.originalMode);
         }
       } catch (tmpErr) {
         try {
-          await fs2.unlink(tmpPath);
+          await fs3.unlink(tmpPath);
         } catch {
         }
         throw tmpErr;
       }
       try {
-        await fs2.rename(tmpPath, target);
+        await fs3.rename(tmpPath, target);
         written.push(plan);
       } catch (renameErr) {
         try {
-          await fs2.unlink(tmpPath);
+          await fs3.unlink(tmpPath);
         } catch {
         }
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           try {
-            await fs2.unlink(target);
+            await fs3.unlink(target);
           } catch {
           }
         }
-        await fs2.writeFile(target, plan.newContent, "utf8");
+        await fs3.writeFile(target, plan.newContent, "utf8");
         if (plan.originalMode !== null && process.platform !== "win32") {
           try {
-            await fs2.chmod(target, plan.originalMode);
+            await fs3.chmod(target, plan.originalMode);
           } catch {
           }
         }
@@ -2702,23 +2828,23 @@ async function commitPlannedWrites(plans) {
       const target = item.writeTargetPath;
       try {
         if (item.originalSymlinkTarget) {
-          await fs2.unlink(target).catch(() => {
+          await fs3.unlink(target).catch(() => {
           });
-          await fs2.symlink(item.originalSymlinkTarget, target);
+          await fs3.symlink(item.originalSymlinkTarget, target);
         } else if (item.existed && item.originalBuffer !== null) {
-          await fs2.writeFile(target, item.originalBuffer);
+          await fs3.writeFile(target, item.originalBuffer);
           if (item.originalMode !== null && process.platform !== "win32") {
-            await fs2.chmod(target, item.originalMode);
+            await fs3.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs2.unlink(target);
+          await fs3.unlink(target);
         }
       } catch {
       }
     }
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
-        await fs2.rmdir(createdDirs[i]);
+        await fs3.rmdir(createdDirs[i]);
       } catch {
       }
     }
@@ -3063,7 +3189,7 @@ async function runApplyEdits(input) {
   if (!input.dryRun && validatedVerify?.cwd) {
     const resolvedVerifyCwd = resolvePath(validatedVerify.cwd, baseCwd);
     try {
-      const st = await fs2.stat(resolvedVerifyCwd);
+      const st = await fs3.stat(resolvedVerifyCwd);
       if (!st.isDirectory()) {
         return {
           text: `Validation failed (0 files modified):
@@ -3094,7 +3220,7 @@ async function runApplyEdits(input) {
     }
     const absPath = resolvePath(entry.path, baseCwd);
     const writeTargetPath = await canonicalizeTargetPath(absPath);
-    const relPath = toPosixPath(path3.relative(baseCwd, absPath)) || path3.basename(absPath);
+    const relPath = toPosixPath(path4.relative(baseCwd, absPath)) || path4.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
         errors.push(`${relPath} hunk #${err.hunkIndex + 1}: ${err.message}`);
@@ -3155,10 +3281,10 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       let originalMode = null;
       let originalSymlinkTarget = null;
       try {
-        const lst = await fs2.lstat(item.writeTargetPath);
+        const lst = await fs3.lstat(item.writeTargetPath);
         if (lst.isSymbolicLink()) {
           try {
-            const st = await fs2.stat(item.writeTargetPath);
+            const st = await fs3.stat(item.writeTargetPath);
             if (st.isDirectory()) {
               errors.push(`${item.relPath}: target path is a directory`);
               continue;
@@ -3190,7 +3316,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
                 );
                 continue;
               }
-              originalSymlinkTarget = await fs2.readlink(item.writeTargetPath);
+              originalSymlinkTarget = await fs3.readlink(item.writeTargetPath);
             } else {
               errors.push(
                 `${item.relPath}: ${statErr instanceof Error ? statErr.message : String(statErr)}`
@@ -3199,7 +3325,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
             }
           }
         } else {
-          const st = await fs2.stat(item.writeTargetPath);
+          const st = await fs3.stat(item.writeTargetPath);
           if (st.isDirectory()) {
             errors.push(`${item.relPath}: target path is a directory`);
             continue;
@@ -3404,31 +3530,40 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
       Buffer.byteLength(appliedFull, "utf8"),
       Buffer.byteLength(minApplied, "utf8")
     );
+    const renderVerifyWithinBytes = (bodyByteBudget) => {
+      let targetChars = Math.min(maxVerifyChars, bodyByteBudget);
+      let renderRes = renderPreparedCompactCommandOutput(
+        preparedVerify,
+        targetChars
+      );
+      let formatted = renderRes.text;
+      let truncated = renderRes.truncated;
+      for (let iter = 0; iter < 4; iter++) {
+        const actualBytes = Buffer.byteLength(formatted, "utf8");
+        if (actualBytes <= bodyByteBudget || targetChars <= 64) break;
+        targetChars = Math.max(
+          64,
+          Math.floor(targetChars * (bodyByteBudget / actualBytes) * 0.94)
+        );
+        renderRes = renderPreparedCompactCommandOutput(
+          preparedVerify,
+          targetChars
+        );
+        formatted = renderRes.text;
+        truncated = truncated || renderRes.truncated;
+      }
+      if (Buffer.byteLength(formatted, "utf8") > bodyByteBudget) {
+        formatted = truncateHeadTailWithByteNotice(formatted, bodyByteBudget);
+        truncated = true;
+      }
+      return { formatted, truncated };
+    };
     const maxVerifyBodyBytes = Math.max(
       256,
       DEFAULT_INLINE_MAX_BYTES - reservedForApplied - Buffer.byteLength(verifyPrefix, "utf8")
     );
-    let targetChars = Math.min(maxVerifyChars, maxVerifyBodyBytes);
-    let formatted = renderPreparedCompactCommandOutput(
-      preparedVerify,
-      targetChars
-    ).text;
-    for (let iter = 0; iter < 4; iter++) {
-      const actualBytes = Buffer.byteLength(formatted, "utf8");
-      if (actualBytes <= maxVerifyBodyBytes || targetChars <= 64) break;
-      targetChars = Math.max(
-        64,
-        Math.floor(targetChars * (maxVerifyBodyBytes / actualBytes) * 0.94)
-      );
-      formatted = renderPreparedCompactCommandOutput(
-        preparedVerify,
-        targetChars
-      ).text;
-    }
-    if (Buffer.byteLength(formatted, "utf8") > maxVerifyBodyBytes) {
-      formatted = truncateHeadTailWithByteNotice(formatted, maxVerifyBodyBytes);
-    }
-    const verifySection = `${verifyPrefix}${formatted}`;
+    const firstPass = renderVerifyWithinBytes(maxVerifyBodyBytes);
+    const verifySection = `${verifyPrefix}${firstPass.formatted}`;
     const remainingAppliedBytes = DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(verifySection, "utf8");
     const appliedSection = compactSummaryLinesToBytes(
       header,
@@ -3437,8 +3572,44 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
       Math.max(64, remainingAppliedBytes)
     );
     const combined = `${appliedSection}${verifySection}`;
+    const combinedOver = Buffer.byteLength(combined, "utf8") > DEFAULT_INLINE_MAX_BYTES;
+    const hasOmittedRawVerify = preparedVerify.rawChars > 0 && (firstPass.truncated || preparedVerify.collapsedLines > 0 || preparedVerify.kind === "timeout" && preparedVerify.rawLines > 20 || preparedVerify.foldedLines !== void 0 && preparedVerify.foldedLines.length < preparedVerify.rawLines || combinedOver);
+    if (status !== "PASS" && hasOmittedRawVerify) {
+      const rawCombinedVerify = [
+        normalizeTerminalOutput(res.stdout),
+        normalizeTerminalOutput(res.stderr)
+      ].filter(Boolean).join("\n");
+      const fullVerifyOutput = `${verifyPrefix.trimStart()}${rawCombinedVerify || firstPass.formatted}`;
+      const spill = await writeSpillFile("apply_edits_verify", fullVerifyOutput);
+      const footer = spill ? formatSpillFooter(spill) : "";
+      if (spill && canFitSpillFooter(DEFAULT_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES, footer)) {
+        const footerBytes = Buffer.byteLength(footer, "utf8");
+        const maxVerifyBodyWithFooter = Math.max(
+          128,
+          DEFAULT_INLINE_MAX_BYTES - reservedForApplied - Buffer.byteLength(verifyPrefix, "utf8") - footerBytes
+        );
+        const secondPass = renderVerifyWithinBytes(maxVerifyBodyWithFooter);
+        const verifyWithFooterSection = `${verifyPrefix}${secondPass.formatted}`;
+        const remainingAppliedWithFooter = DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(verifyWithFooterSection, "utf8") - footerBytes;
+        const appliedWithFooterSection = compactSummaryLinesToBytes(
+          header,
+          summaryLines,
+          noOpCount,
+          Math.max(64, remainingAppliedWithFooter)
+        );
+        return {
+          text: appendSpillFooterSafely(
+            `${appliedWithFooterSection}${verifyWithFooterSection}`,
+            DEFAULT_INLINE_MAX_BYTES,
+            DEFAULT_INLINE_MAX_BYTES,
+            spill
+          ),
+          isError: false
+        };
+      }
+    }
     return {
-      text: Buffer.byteLength(combined, "utf8") <= DEFAULT_INLINE_MAX_BYTES ? combined : truncateWithByteNotice(combined, DEFAULT_INLINE_MAX_BYTES),
+      text: !combinedOver ? combined : truncateWithByteNotice(combined, DEFAULT_INLINE_MAX_BYTES),
       isError: false
     };
   }
@@ -3449,8 +3620,8 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
 }
 
 // src/tools/batch-search.ts
-import { promises as fs3 } from "node:fs";
-import path4 from "node:path";
+import { promises as fs4 } from "node:fs";
+import path5 from "node:path";
 
 // src/utils/fuzzy-match.ts
 function findContiguousIndex(haystack, needle) {
@@ -3944,7 +4115,7 @@ function resolveFileTypeGlobs(fileType) {
 }
 function fileTypeMatcher(fileType) {
   const matchers = (resolveFileTypeGlobs(fileType) ?? []).map(globToRegExp);
-  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path4.basename(file)));
+  return (file) => matchers.length === 0 || matchers.some((matcher) => matcher.test(path5.basename(file)));
 }
 async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
@@ -3952,7 +4123,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   const summary = query.outputMode === "count" || query.outputMode === "files_with_matches";
   const typeGlobs = resolveFileTypeGlobs(query.fileType);
   const matchesType = fileTypeMatcher(query.fileType);
-  const fileStat = await fs3.stat(searchRoot);
+  const fileStat = await fs4.stat(searchRoot);
   const isFileTarget = fileStat.isFile();
   if (isFileTarget) {
     if (typeGlobs && !matchesType(searchRoot)) {
@@ -3966,12 +4137,12 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
       const rawGlob = negated ? query.glob.slice(1) : query.glob;
       const globRe = globToRegExp(rawGlob);
       const relPosix = relativeFile(baseCwd, searchRoot);
-      const matched = globRe.test(relPosix) || globRe.test(path4.basename(searchRoot));
+      const matched = globRe.test(relPosix) || globRe.test(path5.basename(searchRoot));
       if (negated ? matched : !matched) {
         return { files: [], totalMatches: 0, truncated: false };
       }
     }
-    const fh = await fs3.open(searchRoot, "r");
+    const fh = await fs4.open(searchRoot, "r");
     try {
       const head = Buffer.alloc(Math.min(fileStat.size, 8192));
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
@@ -3998,10 +4169,10 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
   if (query.glob) {
     args.push(`--glob=${query.glob}`);
   }
-  const relNative = path4.relative(baseCwd, searchRoot);
+  const relNative = path5.relative(baseCwd, searchRoot);
   const relRoot = toPosixPath(relNative);
-  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path4.isAbsolute(relRoot);
-  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path4.sep}-` : relNative : searchRoot;
+  const isInsideBaseCwd = relRoot === "" || relRoot !== ".." && !relRoot.startsWith("../") && !path5.isAbsolute(relRoot);
+  const rgSearchTarget = isInsideBaseCwd ? !relNative ? "." : relNative === "-" ? `.${path5.sep}-` : relNative : searchRoot;
   const rootSegments = isInsideBaseCwd ? relRoot ? relRoot.split("/") : [] : toPosixPath(searchRoot).split("/").filter(Boolean);
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
   for (const dir of [
@@ -4137,9 +4308,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     }
   }
   const toRgArgPath = (rawFile) => {
-    const rel = path4.relative(baseCwd, path4.resolve(baseCwd, rawFile));
-    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path4.sep}`) && !path4.isAbsolute(rel) ? rel : rawFile;
-    return chosenPath === "-" ? `.${path4.sep}-` : chosenPath;
+    const rel = path5.relative(baseCwd, path5.resolve(baseCwd, rawFile));
+    const chosenPath = rel && rel !== ".." && !rel.startsWith(`..${path5.sep}`) && !path5.isAbsolute(rel) ? rel : rawFile;
+    return chosenPath === "-" ? `.${path5.sep}-` : chosenPath;
   };
   const rgChunks = [];
   let currentChunk = [];
@@ -4374,12 +4545,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     }
     return globNegated ? !matched : matched;
   };
-  const stat = await fs3.stat(searchRoot);
+  const stat = await fs4.stat(searchRoot);
   const perFileCap = stat.isFile() ? maxResults : Math.min(maxResults, 50);
   let targetFiles;
   let discoveryBudgetExceeded = false;
   if (stat.isFile()) {
-    const relPosix = toPosixPath(path4.relative(baseCwd, searchRoot)) || path4.basename(searchRoot);
+    const relPosix = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
     targetFiles = globMatchesFile(relPosix) ? [{ abs: searchRoot, rel: relativeFile(baseCwd, searchRoot) }] : [];
   } else {
     const includeHidden = Boolean(
@@ -4411,12 +4582,12 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     if (walked.timedOut || walked.dirsTruncated) {
       discoveryBudgetExceeded = true;
     }
-    const rootRel = toPosixPath(path4.relative(baseCwd, searchRoot));
+    const rootRel = toPosixPath(path5.relative(baseCwd, searchRoot));
     const useFastPrefix = Boolean(
-      rootRel === "" || !rootRel.startsWith("..") && !path4.isAbsolute(rootRel)
+      rootRel === "" || !rootRel.startsWith("..") && !path5.isAbsolute(rootRel)
     );
     targetFiles = walked.files.map((rel) => {
-      const abs = path4.join(searchRoot, rel);
+      const abs = path5.join(searchRoot, rel);
       const displayRel = useFastPrefix ? rootRel ? `${rootRel}/${rel}` : rel : relativeFile(baseCwd, abs);
       return { abs, rel: displayRel };
     });
@@ -4486,9 +4657,9 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     const results = await Promise.all(
       batch.map(async ({ abs: absFile, rel: relFile }) => {
         try {
-          const st = await fs3.stat(absFile);
+          const st = await fs4.stat(absFile);
           if (st.size > 2 * 1024 * 1024) return null;
-          const buf = await fs3.readFile(absFile);
+          const buf = await fs4.readFile(absFile);
           if (isLikelyBinary(buf)) return null;
           if (patternBuf && buf.indexOf(patternBuf) === -1) return null;
           const content = buf.toString("utf8");
@@ -4620,13 +4791,13 @@ function buildGlobFallbackPlan(pattern) {
   return null;
 }
 async function formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, sortBy, notePrefix) {
-  const relPrefix = toPosixPath(path4.relative(baseCwd, searchRoot));
+  const relPrefix = toPosixPath(path5.relative(baseCwd, searchRoot));
   const sortedFiles = [...walked.files].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   if (sortBy === "mtime") {
     const mtimes = /* @__PURE__ */ new Map();
     for (let i = 0; i < sortedFiles.length; i += 32) {
       await Promise.all(sortedFiles.slice(i, i + 32).map(async (file) => {
-        const stat = await fs3.lstat(path4.join(searchRoot, file)).catch(() => void 0);
+        const stat = await fs4.lstat(path5.join(searchRoot, file)).catch(() => void 0);
         mtimes.set(file, stat?.mtimeMs ?? -Infinity);
       }));
     }
@@ -4664,8 +4835,8 @@ async function runGlobQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const matchBasename = !pattern.includes("/");
   const includeHidden = patternTargetsHidden(pattern);
   if (isFileTarget) {
-    const rel = toPosixPath(path4.relative(baseCwd, searchRoot)) || path4.basename(searchRoot);
-    const base = path4.basename(searchRoot);
+    const rel = toPosixPath(path5.relative(baseCwd, searchRoot)) || path5.basename(searchRoot);
+    const base = path5.basename(searchRoot);
     const matched = matcher.test(rel) || matchBasename && matcher.test(base);
     if (matched) return rel;
     const fallback2 = buildGlobFallbackPlan(pattern);
@@ -4734,7 +4905,7 @@ ${rel}` : fallback2.emptyMessage;
   return "(no files matched)";
 }
 function relativeFile(baseCwd, file) {
-  return toPosixPath(path4.relative(baseCwd, path4.resolve(baseCwd, file))) || path4.basename(file);
+  return toPosixPath(path5.relative(baseCwd, path5.resolve(baseCwd, file))) || path5.basename(file);
 }
 async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
   const pattern = query.pattern.trim();
@@ -4751,7 +4922,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs
   });
-  const candidates = walked.files.filter(matchesType).map((file) => relativeFile(baseCwd, path4.resolve(searchRoot, file)));
+  const candidates = walked.files.filter(matchesType).map((file) => relativeFile(baseCwd, path5.resolve(searchRoot, file)));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
@@ -5377,12 +5548,12 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
     const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
     let targetStat;
     try {
-      targetStat = await fs3.stat(searchRoot);
+      targetStat = await fs4.stat(searchRoot);
     } catch {
       throw new Error(`Path does not exist: ${query.path || baseCwd}`);
     }
     if (query.type === "git") {
-      const gitCwd = targetStat.isFile() ? path4.dirname(searchRoot) : searchRoot;
+      const gitCwd = targetStat.isFile() ? path5.dirname(searchRoot) : searchRoot;
       const out = await runGitQuery(query, gitCwd, budget);
       return { header, text: `${header}
 ${out}` };
@@ -5513,7 +5684,7 @@ async function runBatchSearch(input, options = {}) {
   const queries = rawQueries;
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs3.stat(baseCwd);
+    const st = await fs4.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -5544,16 +5715,29 @@ async function runBatchSearch(input, options = {}) {
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawSections.length - 1);
   const overChars = joined.length > maxChars;
   const overBytes = Buffer.byteLength(joined, "utf8") > maxBytes;
+  if (!overChars && !overBytes) {
+    return {
+      text: joined,
+      isError: false
+    };
+  }
+  const spill = await writeSpillFile("batch_search", joined);
+  const footer = spill ? formatSpillFooter(spill) : "";
+  const includeFooter = spill !== null && canFitSpillFooter(maxChars, maxBytes, footer);
+  const bodyMaxChars = includeFooter ? maxChars - footer.length : maxChars;
+  const bodyMaxBytes = includeFooter ? maxBytes - Buffer.byteLength(footer, "utf8") : maxBytes;
+  const overBodyChars = joined.length > bodyMaxChars;
+  const overBodyBytes = Buffer.byteLength(joined, "utf8") > bodyMaxBytes;
   let finalSections = rawSections;
-  if (overChars || overBytes) {
+  if (overBodyChars || overBodyBytes) {
     const rawCharLens = rawSections.map((s) => s.length);
     const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
-    const byteBudgets = overBytes ? computeWaterFillBudgets(rawByteLens, Math.max(0, maxBytes - sepBytes)) : rawByteLens.map(() => maxBytes);
-    const charBudgets = overChars ? computeWaterFillBudgets(rawCharLens, Math.max(0, maxChars - sepChars)) : computeWaterFillBudgets(
+    const byteBudgets = overBodyBytes ? computeWaterFillBudgets(rawByteLens, Math.max(0, bodyMaxBytes - sepBytes)) : rawByteLens.map(() => bodyMaxBytes);
+    const charBudgets = overBodyChars ? computeWaterFillBudgets(rawCharLens, Math.max(0, bodyMaxChars - sepChars)) : computeWaterFillBudgets(
       rawCharLens.map(
-        (len, idx) => rawByteLens[idx] > byteBudgets[idx] ? maxChars : len
+        (len, idx) => rawByteLens[idx] > byteBudgets[idx] ? bodyMaxChars : len
       ),
-      Math.max(0, maxChars - sepChars)
+      Math.max(0, bodyMaxChars - sepChars)
     );
     finalSections = executed.map((ex, idx) => {
       const charBudget = charBudgets[idx] ?? 0;
@@ -5573,8 +5757,14 @@ async function runBatchSearch(input, options = {}) {
       return budgeted ?? ex.text;
     });
   }
+  const body = fitSectionsToByteBudget(
+    finalSections,
+    bodyMaxChars,
+    bodyMaxBytes,
+    separator
+  );
   return {
-    text: fitSectionsToByteBudget(finalSections, maxChars, maxBytes, separator),
+    text: includeFooter ? appendSpillFooterSafely(body, maxChars, maxBytes, spill) : body,
     isError: false
   };
 }
@@ -5594,7 +5784,7 @@ function clampInt(val, min, max, fallback = min) {
 }
 
 // src/tools/read-slices.ts
-import path5 from "node:path";
+import path6 from "node:path";
 function isRegexStartContext(line, slashIdx) {
   let j = slashIdx - 1;
   while (j >= 0 && /\s/.test(line[j])) j--;
@@ -7612,7 +7802,7 @@ function extractSfcSymbols(lines, mode) {
   return symbols.length > 0 ? symbols : extractTsJsSymbols(lines);
 }
 function extractSymbolsFromLines(filePath, lines) {
-  const ext = path5.extname(filePath).toLowerCase();
+  const ext = path6.extname(filePath).toLowerCase();
   switch (ext) {
     case ".ts":
     case ".tsx":
@@ -7857,6 +8047,61 @@ ${pickedLines.join("\n")}${packed.footer}`;
   ) : null;
   return fallbackFooter ? `${header}${fallbackFooter}` : header;
 }
+var HEADER_SKIP_EXTS = /* @__PURE__ */ new Set([".md", ".mdx", ".markdown", ".txt", ".json", ".jsonc"]);
+function detectHeaderRange(filePath, lines, symbols) {
+  if (symbols.length === 0) return null;
+  if (HEADER_SKIP_EXTS.has(path6.extname(filePath).toLowerCase())) return null;
+  let firstStart = Number.POSITIVE_INFINITY;
+  for (const sym of symbols) {
+    if (sym.startLine < firstStart) firstStart = sym.startLine;
+  }
+  if (!Number.isFinite(firstStart) || firstStart <= 3) return null;
+  let inBlockComment = false;
+  let lastCodeLine = 0;
+  const limit = Math.min(firstStart - 1, lines.length);
+  for (let i = 0; i < limit; i++) {
+    let line = lines[i]?.trim() ?? "";
+    if (!line) continue;
+    if (i === 0 && line.startsWith("#!")) continue;
+    while (line.length > 0) {
+      if (inBlockComment) {
+        const endIdx = line.indexOf("*/");
+        const htmlEndIdx = line.indexOf("-->");
+        if (endIdx >= 0 && (htmlEndIdx < 0 || endIdx <= htmlEndIdx)) {
+          line = line.slice(endIdx + 2).trim();
+          inBlockComment = false;
+          continue;
+        }
+        if (htmlEndIdx >= 0) {
+          line = line.slice(htmlEndIdx + 3).trim();
+          inBlockComment = false;
+          continue;
+        }
+        line = "";
+        break;
+      }
+      if (line.startsWith("/*")) {
+        inBlockComment = true;
+        line = line.slice(2).trim();
+        continue;
+      }
+      if (line.startsWith("<!--")) {
+        inBlockComment = true;
+        line = line.slice(4).trim();
+        continue;
+      }
+      if (line.startsWith("//") || line.startsWith("#") || line.startsWith("--")) {
+        line = "";
+        break;
+      }
+      break;
+    }
+    if (line.length > 0) {
+      lastCodeLine = i + 1;
+    }
+  }
+  return lastCodeLine >= 1 ? { start: 1, end: lastCodeLine } : null;
+}
 async function runReadSlices(input) {
   const corruptedItems = [];
   let outlines = [];
@@ -8087,11 +8332,12 @@ async function runReadSlices(input) {
     const outlineResults = await Promise.all(
       outlines.map(async (rawPath) => {
         const absPath = resolvePath(rawPath, baseCwd);
-        const relPath = toPosixPath(path5.relative(baseCwd, absPath)) || path5.basename(absPath);
+        const relPath = toPosixPath(path6.relative(baseCwd, absPath)) || path6.basename(absPath);
         try {
           const { lines } = await loadLines(absPath);
           const symbols = extractSymbolsFromLines(absPath, lines);
-          const header = `## Outline: ${relPath} (${lines.length} lines)`;
+          const headerRange = detectHeaderRange(absPath, lines, symbols);
+          const header = headerRange ? `## Outline: ${relPath} (${lines.length} lines) [header L1-L${headerRange.end}]` : `## Outline: ${relPath} (${lines.length} lines)`;
           if (symbols.length === 0) {
             return {
               kind: "static",
@@ -8128,7 +8374,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
           };
         }
         const absPath = resolvePath(req.path, baseCwd);
-        const relPath = toPosixPath(path5.relative(baseCwd, absPath)) || path5.basename(absPath);
+        const relPath = toPosixPath(path6.relative(baseCwd, absPath)) || path6.basename(absPath);
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
             kind: "static",
@@ -8199,16 +8445,25 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
   const rawChars = charSizes.reduce((sum, n) => sum + n, 0) + sepChars;
   const rawBytes = byteSizes.reduce((sum, n) => sum + n, 0) + sepBytes;
   const isOverBudget = rawChars > maxChars || rawBytes > maxBytes;
+  const fullRaw = sectionEntries.map((s) => s.fullText).join(separator);
   if (!isOverBudget) {
     return {
-      text: sectionEntries.map((s) => s.fullText).join(separator),
+      text: fullRaw,
       isError: false
     };
   }
+  const spillTool = slices.length > 0 ? "read_slices" : "quick_outline";
+  const spill = await writeSpillFile(spillTool, fullRaw);
+  const spillFooter = spill ? formatSpillFooter(spill) : "";
   const activeTip = slices.length > 0 ? SLICE_TRUNCATION_TIP : outlines.length > 20 ? OUTLINE_BATCH_TIP : null;
   const applyTip = activeTip !== null && maxChars > activeTip.length + 200;
-  const tipChars = applyTip ? activeTip.length : 0;
-  const tipBytes = applyTip ? Buffer.byteLength(activeTip, "utf8") : 0;
+  const baseTip = applyTip ? activeTip : "";
+  const remCharsForSpill = maxChars - baseTip.length;
+  const remBytesForSpill = maxBytes - Buffer.byteLength(baseTip, "utf8");
+  const applySpill = spill !== null && canFitSpillFooter(remCharsForSpill, remBytesForSpill, spillFooter);
+  const combinedTip = `${baseTip}${applySpill ? spillFooter : ""}`;
+  const tipChars = combinedTip.length;
+  const tipBytes = Buffer.byteLength(combinedTip, "utf8");
   const bodyMaxChars = maxChars - tipChars;
   const bodyMaxBytes = maxBytes - tipBytes;
   const availChars = Math.max(0, bodyMaxChars - sepChars);
@@ -8226,14 +8481,20 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`
     }
     return entry.fullText;
   });
-  const body = fitSectionsToByteBudget(
+  let body = fitSectionsToByteBudget(
     sections,
     bodyMaxChars,
     bodyMaxBytes,
     separator
   );
+  if (body.length > bodyMaxChars) {
+    body = truncateWithNotice(body, bodyMaxChars);
+  }
+  if (Buffer.byteLength(body, "utf8") > bodyMaxBytes) {
+    body = truncateWithByteNotice(body, bodyMaxBytes);
+  }
   return {
-    text: applyTip ? `${body}${activeTip}` : body,
+    text: combinedTip ? `${body}${combinedTip}` : body,
     isError: false
   };
 }
@@ -8322,7 +8583,7 @@ async function runQuickOutline(input) {
 }
 
 // src/tools/run-checks.ts
-import { promises as fs4 } from "node:fs";
+import { promises as fs5 } from "node:fs";
 import { performance } from "node:perf_hooks";
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
@@ -8406,7 +8667,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   }
   const baseCwd = resolvePath(input.cwd || process.cwd());
   try {
-    const st = await fs4.stat(baseCwd);
+    const st = await fs5.stat(baseCwd);
     if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
@@ -8441,7 +8702,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
     if (trimmedSpecCwd) {
       try {
-        const st = await fs4.stat(cmdCwd);
+        const st = await fs5.stat(cmdCwd);
         if (!st.isDirectory()) {
           return {
             text: `Error: commands[${i}].cwd is not a directory: ${cmdCwd}`,
@@ -8499,15 +8760,8 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   }
   const summaryHeader = `Checks: ${counts.join(", ")} (wall: ${wallMs}ms)`;
   const separator = "\n\n";
-  const bodyBudget = Math.max(0, maxChars - summaryHeader.length - separator.length);
-  const bodyByteBudget = maxBytes !== void 0 ? Math.max(
-    0,
-    maxBytes - Buffer.byteLength(summaryHeader, "utf8") - Buffer.byteLength(separator, "utf8")
-  ) : bodyBudget;
   const totalSepChars = separator.length * Math.max(0, outcomes.length - 1);
   const totalSepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, outcomes.length - 1);
-  const availChars = Math.max(0, bodyBudget - totalSepChars);
-  const availBytes = Math.max(0, bodyByteBudget - totalSepBytes);
   const capCmdDisplay = (cmd, maxCmdChars, maxCmdBytes) => {
     if (cmd.length <= maxCmdChars && Buffer.byteLength(cmd, "utf8") <= maxCmdBytes) {
       return cmd;
@@ -8516,7 +8770,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const byteCap = Math.max(8, maxCmdBytes - 3);
     return `${sliceUtf8Bytes(sliceSafeChars(cmd, charCap), byteCap)}...`;
   };
-  const formatNotRunBlock = (spec) => {
+  const formatNotRunBlock = (spec, availChars) => {
     const baseHeader = `## [NOT RUN] ${spec.name}`;
     const notRunBudgetTotal = failedCount > 0 ? Math.min(availChars, Math.floor(availChars * 0.35)) : availChars;
     const perNotRunShare = Math.floor(
@@ -8561,90 +8815,55 @@ $ ${cmd}
 $ ${displayCmd}
 `;
   };
-  let blocks;
-  if (outputMode === "full") {
-    const rawEntries = outcomes.map(({ spec, result, passed }) => {
-      if (!result) {
-        const block = formatNotRunBlock(spec);
-        return {
-          notRun: true,
-          block,
-          charSize: block.length,
-          byteSize: Buffer.byteLength(block, "utf8")
-        };
-      }
-      const badge = result.error ? "ERROR" : result.timedOut ? "TIMEOUT" : passed ? "PASS" : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
-      const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
-      const fullPrefix = `${headerLine}
-$ ${spec.command}
-`;
-      const combined = [
-        normalizeTerminalOutput(result.stdout),
-        normalizeTerminalOutput(result.stderr)
-      ].filter(Boolean).join("\n");
-      const rawBody = result.error ? `spawn error: ${result.error}` : combined || "(no output)";
-      const fullBlock = `${fullPrefix}${rawBody}`;
+  const formatRawOutcomeBlock = (outcome) => {
+    const { spec, result, passed } = outcome;
+    if (!result) {
+      const headerLine2 = `## [NOT RUN] ${spec.name}`;
       return {
-        notRun: false,
-        spec,
-        headerLine,
-        fullPrefix,
-        rawBody,
-        fullBlock,
-        charSize: fullBlock.length,
-        byteSize: Buffer.byteLength(fullBlock, "utf8")
+        headerLine: headerLine2,
+        rawBody: "",
+        fullBlock: `${headerLine2}
+$ ${spec.command}`
       };
-    });
-    const fullCharBudgets = computeWaterFillBudgets(
-      rawEntries.map((e) => e.charSize),
-      availChars
-    );
-    const fullByteBudgets = computeWaterFillBudgets(
-      rawEntries.map((e) => e.byteSize),
-      availBytes
-    );
-    blocks = rawEntries.map((entry, idx) => {
-      if (entry.notRun) return entry.block;
-      const charShare = fullCharBudgets[idx] ?? 0;
-      const byteShare = fullByteBudgets[idx] ?? 0;
-      if (entry.charSize <= charShare && entry.byteSize <= byteShare) {
-        return entry.fullBlock;
-      }
-      const prefix = formatCmdHeaderPrefix(
-        entry.headerLine,
-        entry.spec.command,
-        charShare,
-        byteShare
-      );
-      const allowedChars = Math.max(0, charShare - prefix.length);
-      const allowedBytes = Math.max(
-        0,
-        byteShare - Buffer.byteLength(prefix, "utf8")
-      );
-      let body = entry.rawBody;
-      if (Buffer.byteLength(body, "utf8") > allowedBytes) {
-        body = truncateHeadTailWithByteNotice(body, allowedBytes);
-      }
-      if (body.length > allowedChars) {
-        body = truncateHeadTailWithNotice(body, allowedChars);
-      }
-      return `${prefix}${body}`;
-    });
-  } else {
-    blocks = new Array(outcomes.length);
-    const passEntries = [];
-    const failEntries = [];
-    let notRunChars = 0;
-    let notRunBytes = 0;
-    let passChars = 0;
-    let passBytes = 0;
+    }
+    const badge = result.error ? "ERROR" : result.timedOut ? "TIMEOUT" : passed ? "PASS" : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
+    const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
+    const combined = [
+      normalizeTerminalOutput(result.stdout),
+      normalizeTerminalOutput(result.stderr)
+    ].filter(Boolean).join("\n");
+    const rawBody = result.error ? `spawn error: ${result.error}` : combined || "(no output)";
+    return {
+      headerLine,
+      rawBody,
+      fullBlock: `${headerLine}
+$ ${spec.command}
+${rawBody}`
+    };
+  };
+  const fullModeEntries = outputMode === "full" ? outcomes.map((outcome) => {
+    if (!outcome.result) {
+      return { notRun: true, spec: outcome.spec };
+    }
+    const raw = formatRawOutcomeBlock(outcome);
+    return {
+      notRun: false,
+      spec: outcome.spec,
+      headerLine: raw.headerLine,
+      rawBody: raw.rawBody,
+      fullBlock: raw.fullBlock,
+      charSize: raw.fullBlock.length,
+      byteSize: Buffer.byteLength(raw.fullBlock, "utf8")
+    };
+  }) : [];
+  const passEntries = [];
+  const failEntries = [];
+  const notRunIndices = [];
+  if (outputMode === "compact") {
     for (let i = 0; i < outcomes.length; i++) {
       const { spec, result, passed } = outcomes[i];
       if (!result) {
-        const block = formatNotRunBlock(spec);
-        blocks[i] = block;
-        notRunChars += block.length;
-        notRunBytes += Buffer.byteLength(block, "utf8");
+        notRunIndices.push({ index: i, spec });
         continue;
       }
       if (passed) {
@@ -8658,9 +8877,6 @@ $ ${spec.command}
         });
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
         const fullBlock = `${compactHeader} (\`${spec.command}\`): ${body}`;
-        blocks[i] = fullBlock;
-        passChars += fullBlock.length;
-        passBytes += Buffer.byteLength(fullBlock, "utf8");
         passEntries.push({ index: i, compactHeader, body, fullBlock });
         continue;
       }
@@ -8677,192 +8893,295 @@ $ ${spec.command}
         timedOut: result.timedOut,
         error: result.error
       });
-      const pass1Ceiling = Math.max(
-        bodyBudget,
-        prepared.bodyText.length + 256
-      );
-      const pass1Body = renderPreparedCompactCommandOutput(
-        prepared,
-        pass1Ceiling
-      ).text;
+      const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
+      const pass1Res = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
+      const rawFoldedLost = prepared.rawChars > 0 && (prepared.collapsedLines > 0 || prepared.kind === "timeout" && prepared.rawLines > 20 || prepared.foldedLines !== void 0 && prepared.foldedLines.length < prepared.rawLines);
       failEntries.push({
         index: i,
         spec,
         badgeLine,
         header,
         prepared,
-        pass1Body,
-        pass1Block: `${header}${pass1Body}`
+        pass1Body: pass1Res.text,
+        pass1Block: `${header}${pass1Res.text}`,
+        pass1Truncated: pass1Res.truncated,
+        rawFoldedLost
       });
     }
-    if (failEntries.length > 0) {
-      const availAfterNotRunChars = Math.max(0, availChars - notRunChars);
-      const availAfterNotRunBytes = Math.max(0, availBytes - notRunBytes);
-      const rawFailPoolChars = Math.max(0, availAfterNotRunChars - passChars);
-      const rawFailPoolBytes = Math.max(0, availAfterNotRunBytes - passBytes);
-      if (passEntries.length > 0) {
-        const totalFailDemandChars = failEntries.reduce(
-          (sum, f) => sum + f.pass1Block.length,
-          0
-        );
-        const totalFailDemandBytes = failEntries.reduce(
-          (sum, f) => sum + Buffer.byteLength(f.pass1Block, "utf8"),
-          0
-        );
-        const maxFailCeilingChars = Math.floor(availAfterNotRunChars * 0.85);
-        const maxFailCeilingBytes = Math.floor(availAfterNotRunBytes * 0.85);
-        const failFloorChars = Math.min(
-          maxFailCeilingChars,
-          Math.max(
-            failEntries.reduce(
-              (sum, f) => sum + Math.min(f.header.length, 120) + Math.min(f.pass1Body.length, 160),
-              0
-            ),
-            Math.floor(availAfterNotRunChars * 0.6)
-          )
-        );
-        const failFloorBytes = Math.min(
-          maxFailCeilingBytes,
-          Math.max(
-            failEntries.reduce(
-              (sum, f) => sum + Math.min(Buffer.byteLength(f.header, "utf8"), 120) + Math.min(Buffer.byteLength(f.pass1Body, "utf8"), 160),
-              0
-            ),
-            Math.floor(availAfterNotRunBytes * 0.6)
-          )
-        );
-        const desiredFailChars = Math.min(totalFailDemandChars, failFloorChars);
-        const desiredFailBytes = Math.min(totalFailDemandBytes, failFloorBytes);
-        if (rawFailPoolChars < desiredFailChars || rawFailPoolBytes < desiredFailBytes) {
-          const passPoolChars = Math.max(
-            0,
-            availAfterNotRunChars - Math.max(rawFailPoolChars, desiredFailChars)
-          );
-          const passPoolBytes = Math.max(
-            0,
-            availAfterNotRunBytes - Math.max(rawFailPoolBytes, desiredFailBytes)
-          );
-          const passCharShares = computeWaterFillBudgets(
-            passEntries.map((p) => p.fullBlock.length),
-            passPoolChars
-          );
-          const passByteShares = computeWaterFillBudgets(
-            passEntries.map((p) => Buffer.byteLength(p.fullBlock, "utf8")),
-            passPoolBytes
-          );
-          passChars = 0;
-          passBytes = 0;
-          for (let pIdx = 0; pIdx < passEntries.length; pIdx++) {
-            const p = passEntries[pIdx];
-            const shareChars = passCharShares[pIdx] ?? 0;
-            const shareBytes = passByteShares[pIdx] ?? 0;
-            let shrunk = p.fullBlock;
-            if (shrunk.length > shareChars || Buffer.byteLength(shrunk, "utf8") > shareBytes) {
-              const noCmd = `${p.compactHeader}: ${p.body}`;
-              if (noCmd.length <= shareChars && Buffer.byteLength(noCmd, "utf8") <= shareBytes) {
-                shrunk = noCmd;
-              } else {
-                const hdrBytes = Buffer.byteLength(p.compactHeader, "utf8");
-                const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
-                const bodyBytesAvail = shareBytes - hdrBytes - 2;
-                if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
-                  const trimmedBody = sliceUtf8Bytes(
-                    sliceSafeChars(p.body, bodyCharsAvail - 3),
-                    bodyBytesAvail - 3
-                  );
-                  shrunk = `${p.compactHeader}: ${trimmedBody}...`;
-                } else if (p.compactHeader.length <= shareChars && hdrBytes <= shareBytes) {
-                  shrunk = p.compactHeader;
-                } else {
-                  shrunk = sliceUtf8Bytes(
-                    sliceSafeChars(p.compactHeader, shareChars),
-                    shareBytes
-                  );
-                }
-              }
-            }
-            blocks[p.index] = shrunk;
-            passChars += shrunk.length;
-            passBytes += Buffer.byteLength(shrunk, "utf8");
-          }
+  }
+  const renderWithBudget = (targetMaxChars, targetMaxBytes) => {
+    const bodyBudget = Math.max(
+      0,
+      targetMaxChars - summaryHeader.length - separator.length
+    );
+    const bodyByteBudget = targetMaxBytes !== void 0 ? Math.max(
+      0,
+      targetMaxBytes - Buffer.byteLength(summaryHeader, "utf8") - Buffer.byteLength(separator, "utf8")
+    ) : bodyBudget;
+    const availChars = Math.max(0, bodyBudget - totalSepChars);
+    const availBytes = Math.max(0, bodyByteBudget - totalSepBytes);
+    let blocks;
+    let anyEntryTruncated = false;
+    let anyFailContentOmitted = false;
+    if (outputMode === "full") {
+      const preparedEntries = fullModeEntries.map((entry) => {
+        if (entry.notRun) {
+          const block = formatNotRunBlock(entry.spec, availChars);
+          return {
+            notRun: true,
+            block,
+            charSize: block.length,
+            byteSize: Buffer.byteLength(block, "utf8")
+          };
         }
-      }
-      const failPoolChars = Math.max(0, availAfterNotRunChars - passChars);
-      const failPoolBytes = Math.max(0, availAfterNotRunBytes - passBytes);
-      const charBlockBudgets = computeWaterFillBudgets(
-        failEntries.map((entry) => entry.pass1Block.length),
-        failPoolChars
+        return entry;
+      });
+      const fullCharBudgets = computeWaterFillBudgets(
+        preparedEntries.map((e) => e.charSize),
+        availChars
       );
-      const byteBlockBudgets = computeWaterFillBudgets(
-        failEntries.map((entry) => Buffer.byteLength(entry.pass1Block, "utf8")),
-        failPoolBytes
+      const fullByteBudgets = computeWaterFillBudgets(
+        preparedEntries.map((e) => e.byteSize),
+        availBytes
       );
-      for (let j = 0; j < failEntries.length; j++) {
-        const entry = failEntries[j];
-        const blockCharBudget = charBlockBudgets[j] ?? 0;
-        const blockByteBudget = byteBlockBudgets[j] ?? 0;
-        const pass1BodyBytes = Buffer.byteLength(entry.pass1Body, "utf8");
-        const effectiveHeader = formatCmdHeaderPrefix(
-          entry.badgeLine,
+      blocks = preparedEntries.map((entry, idx) => {
+        if (entry.notRun) return entry.block;
+        const charShare = fullCharBudgets[idx] ?? 0;
+        const byteShare = fullByteBudgets[idx] ?? 0;
+        if (entry.charSize <= charShare && entry.byteSize <= byteShare) {
+          return entry.fullBlock;
+        }
+        anyEntryTruncated = true;
+        const prefix = formatCmdHeaderPrefix(
+          entry.headerLine,
           entry.spec.command,
-          blockCharBudget,
-          blockByteBudget
+          charShare,
+          byteShare
         );
-        const headerChars = effectiveHeader.length;
-        const headerBytes = Buffer.byteLength(effectiveHeader, "utf8");
-        const allowedBodyChars = Math.max(0, blockCharBudget - headerChars);
-        const allowedBodyBytes = Math.max(0, blockByteBudget - headerBytes);
-        if (entry.pass1Body.length <= allowedBodyChars && pass1BodyBytes <= allowedBodyBytes) {
-          blocks[entry.index] = `${effectiveHeader}${entry.pass1Body}`;
-          continue;
+        const allowedChars = Math.max(0, charShare - prefix.length);
+        const allowedBytes = Math.max(
+          0,
+          byteShare - Buffer.byteLength(prefix, "utf8")
+        );
+        let body = entry.rawBody;
+        if (Buffer.byteLength(body, "utf8") > allowedBytes) {
+          body = truncateHeadTailWithByteNotice(body, allowedBytes);
         }
-        const bytesPerChar = pass1BodyBytes / Math.max(1, entry.pass1Body.length);
-        let targetChars = Math.min(
-          allowedBodyChars,
-          Math.floor(allowedBodyBytes / Math.max(1, bytesPerChar))
-        );
-        let compactedBody = targetChars > 0 ? renderPreparedCompactCommandOutput(entry.prepared, targetChars).text : "";
-        for (let iter = 0; iter < 4 && targetChars > 1; iter++) {
-          const curBytes = Buffer.byteLength(compactedBody, "utf8");
-          if (curBytes <= allowedBodyBytes) break;
-          const basisChars = Math.min(targetChars, compactedBody.length);
-          if (basisChars <= 1) {
-            targetChars = 1;
-            compactedBody = renderPreparedCompactCommandOutput(entry.prepared, 1).text;
-            break;
-          }
-          targetChars = Math.max(
-            1,
-            Math.min(
-              basisChars - 1,
-              Math.floor(basisChars * (allowedBodyBytes / curBytes) * 0.98)
+        if (body.length > allowedChars) {
+          body = truncateHeadTailWithNotice(body, allowedChars);
+        }
+        return `${prefix}${body}`;
+      });
+    } else {
+      blocks = new Array(outcomes.length);
+      let notRunChars = 0;
+      let notRunBytes = 0;
+      let passChars = 0;
+      let passBytes = 0;
+      for (const nr of notRunIndices) {
+        const block = formatNotRunBlock(nr.spec, availChars);
+        blocks[nr.index] = block;
+        notRunChars += block.length;
+        notRunBytes += Buffer.byteLength(block, "utf8");
+      }
+      for (const p of passEntries) {
+        blocks[p.index] = p.fullBlock;
+        passChars += p.fullBlock.length;
+        passBytes += Buffer.byteLength(p.fullBlock, "utf8");
+      }
+      if (failEntries.length > 0) {
+        const availAfterNotRunChars = Math.max(0, availChars - notRunChars);
+        const availAfterNotRunBytes = Math.max(0, availBytes - notRunBytes);
+        const rawFailPoolChars = Math.max(0, availAfterNotRunChars - passChars);
+        const rawFailPoolBytes = Math.max(0, availAfterNotRunBytes - passBytes);
+        if (passEntries.length > 0) {
+          const totalFailDemandChars = failEntries.reduce(
+            (sum, f) => sum + f.pass1Block.length,
+            0
+          );
+          const totalFailDemandBytes = failEntries.reduce(
+            (sum, f) => sum + Buffer.byteLength(f.pass1Block, "utf8"),
+            0
+          );
+          const maxFailCeilingChars = Math.floor(availAfterNotRunChars * 0.85);
+          const maxFailCeilingBytes = Math.floor(availAfterNotRunBytes * 0.85);
+          const failFloorChars = Math.min(
+            maxFailCeilingChars,
+            Math.max(
+              failEntries.reduce(
+                (sum, f) => sum + Math.min(f.header.length, 120) + Math.min(f.pass1Body.length, 160),
+                0
+              ),
+              Math.floor(availAfterNotRunChars * 0.6)
             )
           );
-          compactedBody = renderPreparedCompactCommandOutput(
-            entry.prepared,
-            targetChars
-          ).text;
+          const failFloorBytes = Math.min(
+            maxFailCeilingBytes,
+            Math.max(
+              failEntries.reduce(
+                (sum, f) => sum + Math.min(Buffer.byteLength(f.header, "utf8"), 120) + Math.min(Buffer.byteLength(f.pass1Body, "utf8"), 160),
+                0
+              ),
+              Math.floor(availAfterNotRunBytes * 0.6)
+            )
+          );
+          const desiredFailChars = Math.min(totalFailDemandChars, failFloorChars);
+          const desiredFailBytes = Math.min(totalFailDemandBytes, failFloorBytes);
+          if (rawFailPoolChars < desiredFailChars || rawFailPoolBytes < desiredFailBytes) {
+            const passPoolChars = Math.max(
+              0,
+              availAfterNotRunChars - Math.max(rawFailPoolChars, desiredFailChars)
+            );
+            const passPoolBytes = Math.max(
+              0,
+              availAfterNotRunBytes - Math.max(rawFailPoolBytes, desiredFailBytes)
+            );
+            const passCharShares = computeWaterFillBudgets(
+              passEntries.map((p) => p.fullBlock.length),
+              passPoolChars
+            );
+            const passByteShares = computeWaterFillBudgets(
+              passEntries.map((p) => Buffer.byteLength(p.fullBlock, "utf8")),
+              passPoolBytes
+            );
+            passChars = 0;
+            passBytes = 0;
+            for (let pIdx = 0; pIdx < passEntries.length; pIdx++) {
+              const p = passEntries[pIdx];
+              const shareChars = passCharShares[pIdx] ?? 0;
+              const shareBytes = passByteShares[pIdx] ?? 0;
+              let shrunk = p.fullBlock;
+              if (shrunk.length > shareChars || Buffer.byteLength(shrunk, "utf8") > shareBytes) {
+                const noCmd = `${p.compactHeader}: ${p.body}`;
+                if (noCmd.length <= shareChars && Buffer.byteLength(noCmd, "utf8") <= shareBytes) {
+                  shrunk = noCmd;
+                } else {
+                  const hdrBytes = Buffer.byteLength(p.compactHeader, "utf8");
+                  const bodyCharsAvail = shareChars - p.compactHeader.length - 2;
+                  const bodyBytesAvail = shareBytes - hdrBytes - 2;
+                  if (bodyCharsAvail >= 8 && bodyBytesAvail >= 8) {
+                    const trimmedBody = sliceUtf8Bytes(
+                      sliceSafeChars(p.body, bodyCharsAvail - 3),
+                      bodyBytesAvail - 3
+                    );
+                    shrunk = `${p.compactHeader}: ${trimmedBody}...`;
+                  } else if (p.compactHeader.length <= shareChars && hdrBytes <= shareBytes) {
+                    shrunk = p.compactHeader;
+                  } else {
+                    shrunk = sliceUtf8Bytes(
+                      sliceSafeChars(p.compactHeader, shareChars),
+                      shareBytes
+                    );
+                  }
+                }
+              }
+              blocks[p.index] = shrunk;
+              passChars += shrunk.length;
+              passBytes += Buffer.byteLength(shrunk, "utf8");
+            }
+          }
         }
-        blocks[entry.index] = `${effectiveHeader}${compactedBody}`;
+        const failPoolChars = Math.max(0, availAfterNotRunChars - passChars);
+        const failPoolBytes = Math.max(0, availAfterNotRunBytes - passBytes);
+        const charBlockBudgets = computeWaterFillBudgets(
+          failEntries.map((entry) => entry.pass1Block.length),
+          failPoolChars
+        );
+        const byteBlockBudgets = computeWaterFillBudgets(
+          failEntries.map((entry) => Buffer.byteLength(entry.pass1Block, "utf8")),
+          failPoolBytes
+        );
+        for (let j = 0; j < failEntries.length; j++) {
+          const entry = failEntries[j];
+          if (entry.rawFoldedLost || entry.pass1Truncated) {
+            anyFailContentOmitted = true;
+          }
+          const blockCharBudget = charBlockBudgets[j] ?? 0;
+          const blockByteBudget = byteBlockBudgets[j] ?? 0;
+          const pass1BodyBytes = Buffer.byteLength(entry.pass1Body, "utf8");
+          const effectiveHeader = formatCmdHeaderPrefix(
+            entry.badgeLine,
+            entry.spec.command,
+            blockCharBudget,
+            blockByteBudget
+          );
+          const headerChars = effectiveHeader.length;
+          const headerBytes = Buffer.byteLength(effectiveHeader, "utf8");
+          const allowedBodyChars = Math.max(0, blockCharBudget - headerChars);
+          const allowedBodyBytes = Math.max(0, blockByteBudget - headerBytes);
+          if (entry.pass1Body.length <= allowedBodyChars && pass1BodyBytes <= allowedBodyBytes) {
+            blocks[entry.index] = `${effectiveHeader}${entry.pass1Body}`;
+            continue;
+          }
+          anyFailContentOmitted = true;
+          const bytesPerChar = pass1BodyBytes / Math.max(1, entry.pass1Body.length);
+          let targetChars = Math.min(
+            allowedBodyChars,
+            Math.floor(allowedBodyBytes / Math.max(1, bytesPerChar))
+          );
+          let compactedBody = targetChars > 0 ? renderPreparedCompactCommandOutput(entry.prepared, targetChars).text : "";
+          for (let iter = 0; iter < 4 && targetChars > 1; iter++) {
+            const curBytes = Buffer.byteLength(compactedBody, "utf8");
+            if (curBytes <= allowedBodyBytes) break;
+            const basisChars = Math.min(targetChars, compactedBody.length);
+            if (basisChars <= 1) {
+              targetChars = 1;
+              compactedBody = renderPreparedCompactCommandOutput(entry.prepared, 1).text;
+              break;
+            }
+            targetChars = Math.max(
+              1,
+              Math.min(
+                basisChars - 1,
+                Math.floor(basisChars * (allowedBodyBytes / curBytes) * 0.98)
+              )
+            );
+            compactedBody = renderPreparedCompactCommandOutput(
+              entry.prepared,
+              targetChars
+            ).text;
+          }
+          blocks[entry.index] = `${effectiveHeader}${compactedBody}`;
+        }
       }
     }
+    const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
+    const joinedBlocks = nonEmptyBlocks.join(separator);
+    const fittedBlocks = fitSectionsToByteBudget(
+      nonEmptyBlocks,
+      bodyBudget,
+      bodyByteBudget,
+      separator,
+      "head-tail"
+    );
+    const assembled = `${summaryHeader}${separator}${fittedBlocks}`;
+    const assemblyTruncated = fittedBlocks !== joinedBlocks || assembled.length > targetMaxChars || targetMaxBytes !== void 0 && Buffer.byteLength(assembled, "utf8") > targetMaxBytes;
+    let text = truncateWithNotice(assembled, targetMaxChars);
+    if (targetMaxBytes !== void 0) {
+      text = truncateWithByteNotice(text, targetMaxBytes);
+    }
+    const needsSpill = outputMode === "full" ? anyEntryTruncated || assemblyTruncated : failedCount > 0 && (anyFailContentOmitted || assemblyTruncated);
+    return { text, needsSpill };
+  };
+  const firstPass = renderWithBudget(maxChars, maxBytes);
+  if (!firstPass.needsSpill) {
+    return { text: firstPass.text, isError: false };
   }
-  const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
-  const fittedBlocks = fitSectionsToByteBudget(
-    nonEmptyBlocks,
-    bodyBudget,
-    bodyByteBudget,
-    separator,
-    "head-tail"
-  );
-  let text = truncateWithNotice(
-    `${summaryHeader}${separator}${fittedBlocks}`,
-    maxChars
-  );
-  if (maxBytes !== void 0) {
-    text = truncateWithByteNotice(text, maxBytes);
+  const rawTranscript = `${summaryHeader}${separator}${outcomes.map((o) => formatRawOutcomeBlock(o).fullBlock).join(separator)}`;
+  const spill = await writeSpillFile("run_checks", rawTranscript);
+  const footer = spill ? formatSpillFooter(spill) : "";
+  if (spill && canFitSpillFooter(maxChars, maxBytes, footer)) {
+    const footerBytes = Buffer.byteLength(footer, "utf8");
+    const secondPass = renderWithBudget(
+      maxChars - footer.length,
+      maxBytes - footerBytes
+    );
+    return {
+      text: appendSpillFooterSafely(secondPass.text, maxChars, maxBytes, spill),
+      isError: false
+    };
   }
-  return { text, isError: false };
+  return { text: firstPass.text, isError: false };
 }
 function clampInt2(val, min, max, fallback) {
   if (typeof val !== "number" && typeof val !== "string") return fallback;
@@ -9493,9 +9812,9 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs6 from "node:fs";
-import os4 from "node:os";
-import path7 from "node:path";
+import fs7 from "node:fs";
+import os5 from "node:os";
+import path8 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/protocol/mcp.ts
@@ -10139,9 +10458,9 @@ ${serialized}`);
 };
 
 // src/utils/host-compat.ts
-import fs5 from "node:fs";
-import os3 from "node:os";
-import path6 from "node:path";
+import fs6 from "node:fs";
+import os4 from "node:os";
+import path7 from "node:path";
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -10410,13 +10729,13 @@ function resolveHostCompat(signals = {}, rules = HOST_COMPAT_RULES) {
 }
 function getConfigPath(env = process.env) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os3.homedir() : env.HOME || env.USERPROFILE || os3.homedir();
-  const cacheDir = custom ? path6.resolve(custom) : path6.join(home, ".gemini", "cache", "agy-fast");
-  return path6.join(cacheDir, "config.json");
+  const home = process.platform === "win32" ? env.USERPROFILE || env.HOME || os4.homedir() : env.HOME || env.USERPROFILE || os4.homedir();
+  const cacheDir = custom ? path7.resolve(custom) : path7.join(home, ".gemini", "cache", "agy-fast");
+  return path7.join(cacheDir, "config.json");
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs5.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs6.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -10426,8 +10745,8 @@ function readSavedEditsFormatSync(env = process.env) {
 
 // src/mcp-server-core.ts
 var SERVER_VERSION = "0.3.2";
-var DEFAULT_PLUGIN_ROOT = path7.resolve(
-  path7.dirname(fileURLToPath2(import.meta.url)),
+var DEFAULT_PLUGIN_ROOT = path8.resolve(
+  path8.dirname(fileURLToPath2(import.meta.url)),
   ".."
 );
 var ALL_MCP_TOOLS = [
@@ -10622,9 +10941,9 @@ function printMcpServerHelp() {
   );
 }
 function canonicalizeDir(dirPath) {
-  const resolved = path7.resolve(dirPath);
+  const resolved = path8.resolve(dirPath);
   try {
-    return typeof fs6.realpathSync.native === "function" ? fs6.realpathSync.native(resolved) : fs6.realpathSync(resolved);
+    return typeof fs7.realpathSync.native === "function" ? fs7.realpathSync.native(resolved) : fs7.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -10633,8 +10952,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path7.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path7.sep}`) && !path7.isAbsolute(rel);
+  const rel = path8.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path8.sep}`) && !path8.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -10648,15 +10967,15 @@ function isSameDir(a, b) {
 }
 function detectNonWorkspaceCwd(env, currentCwd) {
   const canonCwd = canonicalizeDir(currentCwd);
-  if (path7.parse(canonCwd).root === canonCwd) {
+  if (path8.parse(canonCwd).root === canonCwd) {
     return { dir: canonCwd, place: "the filesystem root" };
   }
-  const isFullAbsPath = (p) => process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p) : path7.isAbsolute(p);
+  const isFullAbsPath = (p) => process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(p) : path8.isAbsolute(p);
   const driveHome = process.platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
   const homes = [env.HOME, env.USERPROFILE, driveHome].map((h) => typeof h === "string" ? h.trim() : "").filter((h) => h && isFullAbsPath(h));
   if (homes.length === 0 && env === process.env) {
     try {
-      const osHome = os4.homedir();
+      const osHome = os5.homedir();
       if (isFullAbsPath(osHome)) homes.push(osHome);
     } catch {
     }
@@ -10680,7 +10999,7 @@ function detectPluginInstallCwd(env, currentCwd, scriptPluginRoot) {
   }
   const canonScriptRoot = canonicalizeDir(scriptPluginRoot);
   if (isSameOrSubdir(canonCwd, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs6.existsSync(path7.join(canonScriptRoot, "plugin.json")) && !fs6.existsSync(path7.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs7.existsSync(path8.join(canonScriptRoot, "plugin.json")) && !fs7.existsSync(path8.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -10800,11 +11119,11 @@ function createAgyFastServer(options = {}) {
         value: { ...args, cwd: void 0 }
       };
     }
-    if (!path7.isAbsolute(rawCwd) && !isHomePath) {
+    if (!path8.isAbsolute(rawCwd) && !isHomePath) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path7.resolve(defaultCwd, rawCwd) }
+          value: { ...args, cwd: path8.resolve(defaultCwd, rawCwd) }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -10846,12 +11165,12 @@ function createAgyFastServer(options = {}) {
       if (typeof rawCwd !== "string" || !rawCwd.trim()) return true;
       const trimmed = rawCwd.trim();
       const isHome = trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\");
-      return !path7.isAbsolute(trimmed) && !isHome;
+      return !path8.isAbsolute(trimmed) && !isHome;
     },
     onWorkspaceRoots: (paths) => {
       for (const candidate of paths) {
         try {
-          if (fs6.statSync(candidate).isDirectory()) {
+          if (fs7.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }

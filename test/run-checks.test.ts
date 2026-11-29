@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -981,5 +982,65 @@ describe("run_checks", () => {
     const missingCmd = await runChecks({ commands: [{ command: "   " }] });
     assert.equal(missingCmd.isError, true);
     assert.match(missingCmd.text, /\nExample: \{"commands":/);
+  });
+
+  it("spills folded/truncated failure and full-mode outputs while skipping spill on compact all-PASS", async () => {
+    const spillDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rc-spill-"));
+    const prevSpillDir = process.env.AGY_FAST_SPILL_DIR;
+    process.env.AGY_FAST_SPILL_DIR = spillDir;
+
+    try {
+      const passRes = await runChecks({
+        outputMode: "compact",
+        commands: [
+          {
+            name: "verbose-pass",
+            command: `${nodeBin} -e "for (let i=0;i<50;i++) console.log('PASS_LINE_'+i);"`,
+          },
+        ],
+      });
+      assert.equal(passRes.isError, false);
+      assert.doesNotMatch(passRes.text, /full output saved/);
+
+      const failRes = await runChecks({
+        outputMode: "compact",
+        maxChars: 2000,
+        commands: [
+          {
+            name: "long-fail",
+            command: `${nodeBin} -e "for (let i=0;i<150;i++) console.error('FAIL_TRACE_'+i+' '+'Z'.repeat(30)); process.exit(1)"`,
+          },
+        ],
+      });
+      assert.equal(failRes.isError, false);
+      assert.ok(failRes.text.length <= 2000);
+      assert.ok(Buffer.byteLength(failRes.text, "utf8") <= 8_800);
+      const failMatch = failRes.text.match(/\[full output saved \([^)]+\): ([^\n]+?) — use read_file if truncated\]/);
+      assert.ok(failMatch, failRes.text);
+      const failSaved = await fs.readFile(failMatch[1]!, "utf8");
+      assert.ok(failSaved.includes("FAIL_TRACE_0"));
+      assert.ok(failSaved.includes("FAIL_TRACE_149"));
+
+      const fullOverRes = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "huge-full",
+            command: `${nodeBin} -e "for (let i=0;i<220;i++) console.log('FULL_OUT_'+i+' '+'Q'.repeat(45));"`,
+          },
+        ],
+      });
+      assert.equal(fullOverRes.isError, false);
+      assert.ok(Buffer.byteLength(fullOverRes.text, "utf8") <= 8_800);
+      const fullMatch = fullOverRes.text.match(/\[full output saved \([^)]+\): ([^\n]+?) — use read_file if truncated\]/);
+      assert.ok(fullMatch, fullOverRes.text);
+      const fullSaved = await fs.readFile(fullMatch[1]!, "utf8");
+      assert.ok(fullSaved.includes("FULL_OUT_0"));
+      assert.ok(fullSaved.includes("FULL_OUT_219"));
+    } finally {
+      if (prevSpillDir === undefined) delete process.env.AGY_FAST_SPILL_DIR;
+      else process.env.AGY_FAST_SPILL_DIR = prevSpillDir;
+      await fs.rm(spillDir, { recursive: true, force: true });
+    }
   });
 });
