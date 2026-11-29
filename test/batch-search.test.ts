@@ -1061,7 +1061,7 @@ describe("batch_search", () => {
           }
         };
         for (const line of lines) {
-          if (line.startsWith("... [")) {
+          if (line.startsWith("... [") || line.startsWith("[full output saved ")) {
             flush();
             currentFile = null;
             matchNums = [];
@@ -1636,5 +1636,50 @@ describe("batch_search", () => {
     });
     assert.equal(badQueryRes.isError, false);
     assert.match(badQueryRes.text, /Example: \{"queries":/);
+  });
+
+  it("spills oversized search results to disk while keeping <= 8800B inline and skips spill when under budget", async () => {
+    const spillWork = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-bs-spill-"));
+    const spillDir = path.join(spillWork, "spill");
+    const prevSpillDir = process.env.AGY_FAST_SPILL_DIR;
+    process.env.AGY_FAST_SPILL_DIR = spillDir;
+
+    try {
+      await fs.writeFile(path.join(spillWork, "small.ts"), "export const SMALL_TOKEN = 1;\n", "utf8");
+      const under = await runBatchSearch({
+        cwd: spillWork,
+        queries: [{ type: "text", pattern: "SMALL_TOKEN" }],
+      });
+      assert.equal(under.isError, false);
+      assert.doesNotMatch(under.text, /full output saved/);
+
+      const bigLines = Array.from(
+        { length: 50 },
+        (_, i) => `export const SPILL_HIT_FILE_${i} = "${"X".repeat(60)}";`,
+      ).join("\n");
+      for (let f = 0; f < 4; f++) {
+        await fs.writeFile(
+          path.join(spillWork, `big-${f}.ts`),
+          bigLines.replaceAll("FILE", `F${f}`),
+          "utf8",
+        );
+      }
+
+      const over = await runBatchSearch({
+        cwd: spillWork,
+        queries: [{ type: "text", pattern: "SPILL_HIT_", maxResults: 200 }],
+      });
+      assert.equal(over.isError, false);
+      assert.ok(Buffer.byteLength(over.text, "utf8") <= 8_800);
+      const match = over.text.match(/\[full output saved \([^)]+\): ([^\n]+?) — use read_file if truncated\]/);
+      assert.ok(match, over.text);
+      const savedContent = await fs.readFile(match[1]!, "utf8");
+      assert.ok(savedContent.includes("SPILL_HIT_F0_0"));
+      assert.ok(savedContent.includes("SPILL_HIT_F3_49"));
+    } finally {
+      if (prevSpillDir === undefined) delete process.env.AGY_FAST_SPILL_DIR;
+      else process.env.AGY_FAST_SPILL_DIR = prevSpillDir;
+      await fs.rm(spillWork, { recursive: true, force: true });
+    }
   });
 });

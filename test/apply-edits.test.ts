@@ -2110,4 +2110,51 @@ describe("apply_edits", () => {
     assert.match(wrongHunkKeys.text, /'target' must be a non-empty string/);
     assert.match(wrongHunkKeys.text, /\nExample: \{"edits":/);
   });
+
+  it("spills truncated verify failure output to disk while skipping spill on verify PASS", async () => {
+    const spillDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ae-spill-"));
+    const prevSpillDir = process.env.AGY_FAST_SPILL_DIR;
+    process.env.AGY_FAST_SPILL_DIR = spillDir;
+    const nodeExec = JSON.stringify(process.execPath);
+
+    try {
+      await fs.writeFile(path.join(tmpDir, "spill-verify.ts"), "export const v = 1;\n", "utf8");
+
+      const passRes = await runApplyEdits({
+        cwd: tmpDir,
+        edits: [
+          {
+            path: "spill-verify.ts",
+            hunks: [{ target: "export const v = 1;", replacement: "export const v = 2;" }],
+          },
+        ],
+        verify: `${nodeExec} -e "for (let i=0;i<80;i++) console.log('PASS_LOG_'+i)"`,
+      });
+      assert.equal(passRes.isError, false);
+      assert.doesNotMatch(passRes.text, /full output saved/);
+
+      const failRes = await runApplyEdits({
+        cwd: tmpDir,
+        edits: [
+          {
+            path: "spill-verify.ts",
+            hunks: [{ target: "export const v = 2;", replacement: "export const v = 3;" }],
+          },
+        ],
+        maxVerifyChars: 800,
+        verify: `${nodeExec} -e "for (let i=0;i<120;i++) console.error('VERIFY_ERR_'+i+' '+'M'.repeat(25)); process.exit(1)"`,
+      });
+      assert.equal(failRes.isError, false);
+      assert.ok(Buffer.byteLength(failRes.text, "utf8") <= 8_800);
+      const match = failRes.text.match(/\[full output saved \([^)]+\): ([^\n]+?) — use read_file if truncated\]/);
+      assert.ok(match, failRes.text);
+      const saved = await fs.readFile(match[1]!, "utf8");
+      assert.ok(saved.includes("VERIFY_ERR_0"));
+      assert.ok(saved.includes("VERIFY_ERR_119"));
+    } finally {
+      if (prevSpillDir === undefined) delete process.env.AGY_FAST_SPILL_DIR;
+      else process.env.AGY_FAST_SPILL_DIR = prevSpillDir;
+      await fs.rm(spillDir, { recursive: true, force: true });
+    }
+  });
 });

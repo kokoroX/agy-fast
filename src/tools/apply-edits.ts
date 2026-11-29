@@ -22,12 +22,19 @@ import {
   DEFAULT_INLINE_MAX_BYTES,
   fitSectionsToByteBudget,
   formatExitFailureLabel,
+  normalizeTerminalOutput,
   prepareCompactCommandOutput,
   renderPreparedCompactCommandOutput,
   sliceSafeChars,
   truncateHeadTailWithByteNotice,
   truncateWithByteNotice,
 } from "../utils/output-filter.js";
+import {
+  appendSpillFooterSafely,
+  canFitSpillFooter,
+  formatSpillFooter,
+  writeSpillFile,
+} from "../utils/spill.js";
 
 export interface EditHunk {
   target: string;
@@ -1675,6 +1682,37 @@ export async function runApplyEdits(
             Buffer.byteLength(appliedFull, "utf8"),
             Buffer.byteLength(minApplied, "utf8"),
           );
+    const renderVerifyWithinBytes = (
+      bodyByteBudget: number,
+    ): { formatted: string; truncated: boolean } => {
+      let targetChars = Math.min(maxVerifyChars, bodyByteBudget);
+      let renderRes = renderPreparedCompactCommandOutput(
+        preparedVerify,
+        targetChars,
+      );
+      let formatted = renderRes.text;
+      let truncated = renderRes.truncated;
+      for (let iter = 0; iter < 4; iter++) {
+        const actualBytes = Buffer.byteLength(formatted, "utf8");
+        if (actualBytes <= bodyByteBudget || targetChars <= 64) break;
+        targetChars = Math.max(
+          64,
+          Math.floor(targetChars * (bodyByteBudget / actualBytes) * 0.94),
+        );
+        renderRes = renderPreparedCompactCommandOutput(
+          preparedVerify,
+          targetChars,
+        );
+        formatted = renderRes.text;
+        truncated = truncated || renderRes.truncated;
+      }
+      if (Buffer.byteLength(formatted, "utf8") > bodyByteBudget) {
+        formatted = truncateHeadTailWithByteNotice(formatted, bodyByteBudget);
+        truncated = true;
+      }
+      return { formatted, truncated };
+    };
+
     const maxVerifyBodyBytes = Math.max(
       256,
       DEFAULT_INLINE_MAX_BYTES -
@@ -1682,28 +1720,8 @@ export async function runApplyEdits(
         Buffer.byteLength(verifyPrefix, "utf8"),
     );
 
-    let targetChars = Math.min(maxVerifyChars, maxVerifyBodyBytes);
-    let formatted = renderPreparedCompactCommandOutput(
-      preparedVerify,
-      targetChars,
-    ).text;
-    for (let iter = 0; iter < 4; iter++) {
-      const actualBytes = Buffer.byteLength(formatted, "utf8");
-      if (actualBytes <= maxVerifyBodyBytes || targetChars <= 64) break;
-      targetChars = Math.max(
-        64,
-        Math.floor(targetChars * (maxVerifyBodyBytes / actualBytes) * 0.94),
-      );
-      formatted = renderPreparedCompactCommandOutput(
-        preparedVerify,
-        targetChars,
-      ).text;
-    }
-    if (Buffer.byteLength(formatted, "utf8") > maxVerifyBodyBytes) {
-      formatted = truncateHeadTailWithByteNotice(formatted, maxVerifyBodyBytes);
-    }
-
-    const verifySection = `${verifyPrefix}${formatted}`;
+    const firstPass = renderVerifyWithinBytes(maxVerifyBodyBytes);
+    const verifySection = `${verifyPrefix}${firstPass.formatted}`;
     const remainingAppliedBytes =
       DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(verifySection, "utf8");
     const appliedSection = compactSummaryLinesToBytes(
@@ -1713,9 +1731,66 @@ export async function runApplyEdits(
       Math.max(64, remainingAppliedBytes),
     );
     const combined = `${appliedSection}${verifySection}`;
+    const combinedOver = Buffer.byteLength(combined, "utf8") > DEFAULT_INLINE_MAX_BYTES;
+
+    const hasOmittedRawVerify =
+      preparedVerify.rawChars > 0 &&
+      (firstPass.truncated ||
+        preparedVerify.collapsedLines > 0 ||
+        (preparedVerify.kind === "timeout" && preparedVerify.rawLines > 20) ||
+        (preparedVerify.foldedLines !== undefined &&
+          preparedVerify.foldedLines.length < preparedVerify.rawLines) ||
+        combinedOver);
+
+    if (status !== "PASS" && hasOmittedRawVerify) {
+      const rawCombinedVerify = [
+        normalizeTerminalOutput(res.stdout),
+        normalizeTerminalOutput(res.stderr),
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const fullVerifyOutput = `${verifyPrefix.trimStart()}${rawCombinedVerify || firstPass.formatted}`;
+      const spill = await writeSpillFile("apply_edits_verify", fullVerifyOutput);
+      const footer = spill ? formatSpillFooter(spill) : "";
+      if (
+        spill &&
+        canFitSpillFooter(DEFAULT_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES, footer)
+      ) {
+        const footerBytes = Buffer.byteLength(footer, "utf8");
+        const maxVerifyBodyWithFooter = Math.max(
+          128,
+          DEFAULT_INLINE_MAX_BYTES -
+            reservedForApplied -
+            Buffer.byteLength(verifyPrefix, "utf8") -
+            footerBytes,
+        );
+        const secondPass = renderVerifyWithinBytes(maxVerifyBodyWithFooter);
+        const verifyWithFooterSection = `${verifyPrefix}${secondPass.formatted}`;
+        const remainingAppliedWithFooter =
+          DEFAULT_INLINE_MAX_BYTES -
+          Buffer.byteLength(verifyWithFooterSection, "utf8") -
+          footerBytes;
+        const appliedWithFooterSection = compactSummaryLinesToBytes(
+          header,
+          summaryLines,
+          noOpCount,
+          Math.max(64, remainingAppliedWithFooter),
+        );
+        return {
+          text: appendSpillFooterSafely(
+            `${appliedWithFooterSection}${verifyWithFooterSection}`,
+            DEFAULT_INLINE_MAX_BYTES,
+            DEFAULT_INLINE_MAX_BYTES,
+            spill,
+          ),
+          isError: false,
+        };
+      }
+    }
+
     return {
       text:
-        Buffer.byteLength(combined, "utf8") <= DEFAULT_INLINE_MAX_BYTES
+        !combinedOver
           ? combined
           : truncateWithByteNotice(combined, DEFAULT_INLINE_MAX_BYTES),
       isError: false,

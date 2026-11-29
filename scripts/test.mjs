@@ -78,6 +78,7 @@ try {
   }
   testEnv.HOME = testHome;
   testEnv.USERPROFILE = testHome;
+  testEnv.AGY_FAST_SPILL_DIR = path.join(testHome, "agy-fast-spill");
   testEnv.GIT_CONFIG_NOSYSTEM = "1";
   if (process.platform === "win32") {
     const drive = path.parse(testHome).root.replace(/[\\/]+$/, "");

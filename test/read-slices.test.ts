@@ -1091,7 +1091,7 @@ describe("read_slices", () => {
     assert.match(res.text, /\[function\] trailingShutdown/);
     assert.match(res.text, /method_000\b/);
     assert.doesNotMatch(res.text, /method_099\b/);
-    assert.match(res.text, /\n\.\.\. \(\+\d+ nested symbols omitted\)$/);
+    assert.match(res.text, /\n\.\.\. \(\+\d+ nested symbols omitted\)(?:\n\[full output saved [^\n]+\])?$/);
 
     // 2. Tight per-file budget (10 single-class files at maxChars: 1000) must preserve class symbol without raw double-truncation
     const tightDir = path.join(tmpDir, "tight-class-batch");
@@ -1124,7 +1124,7 @@ describe("read_slices", () => {
     const asciiRes = await runReadSlices({ cwd: tmpDir, outlines: [asciiRel] });
     assert.equal(asciiRes.isError, false);
     assert.ok(Buffer.byteLength(asciiRes.text, "utf8") <= 8_800);
-    const asciiMatch = /\n\.\.\. \(\+(\d+) more top-level symbols in L(\d+)-L(\d+) omitted; use batch_search or read_file\)$/.exec(asciiRes.text);
+    const asciiMatch = /\n\.\.\. \(\+(\d+) more top-level symbols in L(\d+)-L(\d+) omitted; use batch_search or read_file\)(?:\n\[full output saved [^\n]+\])?$/.exec(asciiRes.text);
     assert.ok(asciiMatch);
     assert.equal(Number(asciiMatch[2]), (300 - Number(asciiMatch[1])) * 3 + 1);
     assert.equal(Number(asciiMatch[3]), 900);
@@ -1138,7 +1138,7 @@ describe("read_slices", () => {
     const h2Res = await runReadSlices({ cwd: tmpDir, outlines: [h2Rel], maxChars: 1_200 });
     assert.equal(h2Res.isError, false);
     assert.ok(h2Res.text.length <= 1_200);
-    const h2Match = /\n\.\.\. \(\+(\d+) more top-level symbols in L(\d+)-L(\d+) omitted; use batch_search or read_file\)$/.exec(h2Res.text);
+    const h2Match = /\n\.\.\. \(\+(\d+) more top-level symbols in L(\d+)-L(\d+) omitted; use batch_search or read_file\)(?:\n\[full output saved [^\n]+\])?$/.exec(h2Res.text);
     assert.ok(h2Match);
     assert.equal(Number(h2Match[2]), (80 - Number(h2Match[1])) * 2 + 1);
     assert.equal(Number(h2Match[3]), 160);
@@ -1346,6 +1346,60 @@ describe("read_slices", () => {
       assert.ok(Array.isArray(JSON.parse(emptyEx[1]!).outlines));
     } finally {
       await fs.rm(bareDir, { recursive: true, force: true });
+    }
+  });
+
+  it("annotates header L1-L<end> in quick_outline and spills oversized outlines to disk within <= 8800B", async () => {
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-outline-hdr-"));
+    const spillDir = path.join(workDir, "spill");
+    const prevSpillDir = process.env.AGY_FAST_SPILL_DIR;
+    process.env.AGY_FAST_SPILL_DIR = spillDir;
+
+    try {
+      await fs.writeFile(
+        path.join(workDir, "with-header.ts"),
+        [
+          "// file license comment",
+          "import path from 'node:path';",
+          "import { promises as fs } from 'node:fs';",
+          "",
+          "const DEFAULT_LIMIT = 42;",
+          "",
+          "export function runTask() {",
+          "  return DEFAULT_LIMIT;",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const hdrOut = await runQuickOutline({ cwd: workDir, paths: ["with-header.ts"] });
+      assert.equal(hdrOut.isError, false);
+      assert.match(hdrOut.text, /## Outline: with-header\.ts \(9 lines\) \[header L1-L5\]/);
+      assert.doesNotMatch(hdrOut.text, /full output saved/);
+
+      const bigBody = Array.from(
+        { length: 240 },
+        (_, i) => `export function fnNumber${i}(arg${i}: number) {\n  return arg${i} + ${i};\n}`,
+      ).join("\n");
+      await fs.writeFile(path.join(workDir, "huge-outline.ts"), bigBody, "utf8");
+
+      const overOut = await runQuickOutline({
+        cwd: workDir,
+        paths: ["huge-outline.ts"],
+        maxChars: 2000,
+      });
+      assert.equal(overOut.isError, false);
+      assert.ok(overOut.text.length <= 2000);
+      assert.ok(Buffer.byteLength(overOut.text, "utf8") <= 8_800);
+      const match = overOut.text.match(/\[full output saved \([^)]+\): ([^\n]+?) — use read_file if truncated\]/);
+      assert.ok(match, overOut.text);
+      const saved = await fs.readFile(match[1]!, "utf8");
+      assert.ok(saved.includes("fnNumber0"));
+      assert.ok(saved.includes("fnNumber239"));
+    } finally {
+      if (prevSpillDir === undefined) delete process.env.AGY_FAST_SPILL_DIR;
+      else process.env.AGY_FAST_SPILL_DIR = prevSpillDir;
+      await fs.rm(workDir, { recursive: true, force: true });
     }
   });
 });
